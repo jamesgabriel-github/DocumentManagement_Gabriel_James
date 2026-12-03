@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using DocsManagement.Api.Data;
+using DocsManagement.Api.Errors;
 using DocsManagement.Api.Options;
 using DocsManagement.Api.Services;
 using DocsManagement.Api.Storage;
@@ -22,12 +24,19 @@ builder.Services.AddScoped<IFileValidator, FileValidator>();
 builder.Services.AddScoped<IDocumentService, DocumentService>();
 
 builder.Services.AddControllers();
+builder.Services.AddProblemDetails(options =>
+    options.CustomizeProblemDetails = context =>
+        context.ProblemDetails.Extensions["traceId"] = Activity.Current?.Id ?? context.HttpContext.TraceIdentifier);
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
 Directory.CreateDirectory(app.Services.GetRequiredService<IOptions<StorageOptions>>().Value.RootPath);
+
+app.UseExceptionHandler();
+app.UseStatusCodePages();
 
 if (app.Environment.IsDevelopment())
 {
