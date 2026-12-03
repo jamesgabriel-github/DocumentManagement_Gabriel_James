@@ -2,26 +2,29 @@
 
 C# ASP.NET Core REST API for uploading, listing, downloading and deleting documents, with SQL Server metadata and secure file storage.
 
-> **Status:** in development. Sections marked _(to confirm)_ will be checked against the finished code.
-
 ---
+
+## Overview
+
+Clients can upload a document, list documents, read one document's metadata, download its file and delete it. Metadata is stored in SQL Server and file contents are stored on disk in a configured folder, never in the database.
 
 ## Tech stack
 
-- .NET 8 (LTS), ASP.NET Core Web API (controllers)
-- Entity Framework Core 8 with SQL Server (LocalDB for development)
+- .NET 10 (.NET 8 is the minimum the design needs), ASP.NET Core Web API (controllers)
+- Entity Framework Core 10 with SQL Server (LocalDB for development)
 - Swagger / OpenAPI (Swashbuckle) for interactive docs
 - xUnit, `WebApplicationFactory` and SQLite in-memory for tests
 
 ## Prerequisites
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET SDK](https://dotnet.microsoft.com/download) 10.0.404 or a newer 10.0 SDK. The project targets `net10.0`, and `global.json` pins the SDK it was built with while allowing newer 10.0 releases. .NET 8 is the minimum the code itself needs (it uses `TimeProvider` and `IExceptionHandler`), so retargeting means changing the target framework, the `Microsoft.*` package versions and `global.json` together.
 - SQL Server LocalDB. It is installed with Visual Studio's "ASP.NET and web development" workload, or with the SQL Server Express installer. Check it with `sqllocaldb info`. You do not need WAMP/XAMPP or any server running: LocalDB starts automatically when the app connects.
   - Any other SQL Server instance works too. Change `ConnectionStrings:DefaultConnection` in `src/DocsManagement.Api/appsettings.json`.
-- EF Core CLI tool:
+  - If LocalDB reports "SQL Server process failed to start" and its `error.log` mentions *misaligned log IOs*, your disk reports a sector size larger than 4 KB, which SQL Server does not support. See Microsoft's [troubleshooting article](https://learn.microsoft.com/en-us/troubleshoot/sql/database-engine/database-file-operations/troubleshoot-os-4kb-disk-sector-size) for the registry fix.
+- EF Core CLI tool, with the same major version as the target framework:
 
   ```powershell
-  dotnet tool install --global dotnet-ef --version 8.*
+  dotnet tool install --global dotnet-ef --version 10.*
   ```
 
 ## Getting started
@@ -33,11 +36,14 @@ cd DocsManagementAPI
 # create the database (also done automatically when running in Development)
 dotnet ef database update --project src/DocsManagement.Api
 
+# trust the local HTTPS certificate (once per machine)
+dotnet dev-certs https --trust
+
 # run the API
 dotnet run --project src/DocsManagement.Api
 ```
 
-Then open `https://localhost:<port>/swagger` (the port is printed in the console) to try the endpoints.
+Then open `https://localhost:7023/swagger` to try the endpoints. The ports (`https` 7023, `http` 5151) are set in `Properties/launchSettings.json`.
 
 ### Running the tests
 
@@ -55,19 +61,21 @@ The tests use an in-memory SQLite database and a temporary storage folder, so th
 |---|---|---|
 | `ConnectionStrings:DefaultConnection` | `Server=(localdb)\MSSQLLocalDB;Database=DocsManagementDb;...` | Database for document metadata |
 | `Storage:RootPath` | `App_Data/uploads` | Folder for file contents. Relative paths are resolved from the API project folder. Created on startup. |
-| `Upload:MaxFileSizeBytes` | `10485760` (10 MB) | Maximum size of one uploaded file |
+| `Upload:MaxFileSizeBytes` | `10485760` (10 MB) | Maximum size of one uploaded file. The upload request as a whole is capped at 11 MB in `DocumentsController`, so raising this above 10 MB means raising that cap too. |
 
 ## API reference
 
 | Method | Route | Description | Success | Errors |
 |---|---|---|---|---|
 | `POST` | `/api/documents` | Upload one file as `multipart/form-data` in the field `file` | `201 Created` + `Location` header + metadata | `400`, `413`, `415`, `500` |
-| `GET` | `/api/documents?page=1&pageSize=20` | List document metadata, newest first (no file contents) | `200 OK` | `400` (invalid paging) |
-| `GET` | `/api/documents/{id}` | Get one document's metadata | `200 OK` | `404` |
-| `GET` | `/api/documents/{id}/download` | Download the file | `200 OK` (file stream) | `404` (no record, or file missing on disk) |
+| `GET` | `/api/documents?page=1&pageSize=20` | List document metadata, newest first (no file contents). `page` starts at 1; `pageSize` is 1 to 100, default 20 | `200 OK` | `400` (invalid paging), `500` |
+| `GET` | `/api/documents/{id}` | Get one document's metadata | `200 OK` | `404`, `500` |
+| `GET` | `/api/documents/{id}/download` | Download the file (range requests supported) | `200 OK` (file stream), `206 Partial Content` | `404` (no record, or file missing on disk), `416`, `500` |
 | `DELETE` | `/api/documents/{id}` | Delete the record and its file | `204 No Content` | `404`, `500` |
 
-All errors are returned as [RFC 7807 ProblemDetails](https://www.rfc-editor.org/rfc/rfc7807) JSON with a `traceId`.
+Errors are returned as [RFC 7807 ProblemDetails](https://www.rfc-editor.org/rfc/rfc7807) JSON (`application/problem+json`) with a `traceId`. An upload that is not `multipart/form-data` gets `415`.
+
+The list response has the shape `{ "items": [ ... ], "page": 1, "pageSize": 20, "totalCount": 42 }`.
 
 ### Example metadata response
 
@@ -87,16 +95,16 @@ All errors are returned as [RFC 7807 ProblemDetails](https://www.rfc-editor.org/
 
 ```bash
 # upload
-curl -F "file=@report.pdf" https://localhost:<port>/api/documents
+curl -F "file=@report.pdf" https://localhost:7023/api/documents
 
 # list
-curl "https://localhost:<port>/api/documents?page=1&pageSize=20"
+curl "https://localhost:7023/api/documents?page=1&pageSize=20"
 
 # download (saves with the original filename)
-curl -OJ https://localhost:<port>/api/documents/<id>/download
+curl -OJ https://localhost:7023/api/documents/<id>/download
 
 # delete
-curl -X DELETE https://localhost:<port>/api/documents/<id>
+curl -X DELETE https://localhost:7023/api/documents/<id>
 ```
 
 ## Project structure
@@ -110,10 +118,11 @@ src/DocsManagement.Api/
   Data/          EF Core DbContext and migrations
   Models/        Document entity and response DTOs
   Options/       Strongly typed configuration
-  Errors/        Global exception handler (ProblemDetails)
+  Errors/        Global exception handler and the oversized-upload filter
 tests/DocsManagement.Api.Tests/
   Unit/          Validator, sanitiser and storage tests
   Integration/   End-to-end HTTP tests for every endpoint
+  TestFiles.cs   Builds sample file bytes in memory
 ```
 
 ## Validation and supported file types
@@ -146,7 +155,10 @@ Every upload is checked in this order:
 - **`IFileStorage` abstraction.** Disk access is isolated behind an interface, so it can be tested and later replaced with Azure Blob Storage or S3 without touching the service.
 - **Result objects for expected outcomes.** "Not found" and "invalid file" are normal results, not exceptions. Exceptions are reserved for unexpected failures, which the global handler turns into a `500` ProblemDetails.
 - **ProblemDetails everywhere.** Clients get one consistent, machine-readable error format.
-- **`TimeProvider` and UTC timestamps.** Makes time testable and avoids time-zone ambiguity.
+- **`TimeProvider` and UTC timestamps.** Makes time testable and avoids time-zone ambiguity. Timestamps are `DateTime` because SQLite, used in the tests, cannot order by `DateTimeOffset`.
+- **GUID filenames.** The id is generated by the application, so it can name the file before the row exists. Collisions are practically impossible and no user input reaches a path.
+- **SQLite in the tests.** The integration tests run the real HTTP pipeline against a real relational database, including transactions, without needing SQL Server. The SQL Server migration itself is not exercised by them.
+- **A filter for oversized uploads.** Left alone, MVC reports a body over the request cap as `400`. `ReportOversizedForm` reads the form before model binding so the client gets the correct `413`.
 
 ## File storage and security
 
@@ -164,6 +176,10 @@ Every upload is checked in this order:
 
 **Delete:** the row is deleted inside a database transaction, then the file is deleted, then the transaction is committed. If the file can't be deleted (locked, no permission), the transaction rolls back, both the row and the file remain, and the client gets a `500` and can retry. A file that is already missing counts as deleted.
 
+Once a file has been written or deleted, the step that finishes the job (saving the new row, or committing the delete) is not cancelled if the client disconnects.
+
+If two requests delete the same document at once, one gets `204` and the other `404`.
+
 **Remaining edge cases:** if the process crashes between writing a file and saving its row, an orphan file stays on disk (harmless, and a cleanup job could remove it). If the commit fails after the file was deleted, a row without a file remains; downloading it returns `404 Document file not found`, and deleting it again removes the row.
 
 ## Assumptions
@@ -173,6 +189,8 @@ Every upload is checked in this order:
 - A `.txt` file is accepted if it has no NUL bytes in its first 8 KB.
 - 10 MB means 10 × 1024 × 1024 = 10,485,760 bytes.
 - One file per upload request, sent in the form field `file`.
+- The client's `Content-Type` for a file is ignored; the server derives it from the validated extension.
+- The stored file keeps the validated extension in lowercase (`.jpeg` stays `.jpeg`).
 - Uploading the same content twice creates two separate documents.
 - An id that is not a valid GUID returns `404`.
 - A record whose file is missing returns `404` with the title "Document file not found" on download, and can still be deleted.
@@ -184,6 +202,7 @@ Every upload is checked in this order:
 - Background job to remove orphan files
 - Virus scanning of uploads
 - Azure Blob Storage or S3 implementation of `IFileStorage`
+- Streaming uploads for large files
 - SHA-256 checksums for integrity checks and duplicate detection
 - Authentication, authorization and rate limiting
 - Soft delete with a retention period
