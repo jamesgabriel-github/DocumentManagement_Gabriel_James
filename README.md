@@ -20,7 +20,7 @@ Clients can upload a document, list documents, read one document's metadata, dow
 - [.NET SDK](https://dotnet.microsoft.com/download) 10.0.404 or a newer 10.0 SDK. The project targets `net10.0`, and `global.json` pins the SDK it was built with while allowing newer 10.0 releases. .NET 8 is the minimum the code itself needs (it uses `TimeProvider` and `IExceptionHandler`), so retargeting means changing the target framework, the `Microsoft.*` package versions and `global.json` together.
 - SQL Server LocalDB. It is installed with Visual Studio's "ASP.NET and web development" workload, or with the SQL Server Express installer. Check it with `sqllocaldb info`. You do not need WAMP/XAMPP or any server running: LocalDB starts automatically when the app connects.
   - Any other SQL Server instance works too. Change `ConnectionStrings:DefaultConnection` in `src/DocsManagement.Api/appsettings.json`.
-  - If LocalDB reports "SQL Server process failed to start" and its `error.log` mentions *misaligned log IOs*, your disk reports a sector size larger than 4 KB, which SQL Server does not support. See Microsoft's [troubleshooting article](https://learn.microsoft.com/en-us/troubleshoot/sql/database-engine/database-file-operations/troubleshoot-os-4kb-disk-sector-size) for the registry fix.
+  - If LocalDB reports "SQL Server process failed to start" and its `error.log` mentions *misaligned log IOs*, your disk reports a sector size larger than 4 KB, which SQL Server does not support. Follow [Fixing LocalDB on disks with sectors larger than 4 KB](docs/localdb-troubleshooting.md).
 - EF Core CLI tool, with the same major version as the target framework:
 
   ```powershell
