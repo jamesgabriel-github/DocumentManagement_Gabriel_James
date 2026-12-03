@@ -4,66 +4,144 @@ C# ASP.NET Core REST API for uploading, listing, downloading and deleting docume
 
 ---
 
-## Overview
+## 1. Overview
 
-Clients can upload a document, list documents, read one document's metadata, download its file and delete it. Metadata is stored in SQL Server and file contents are stored on disk in a configured folder, never in the database.
+Clients can upload a document, list documents, read one document's metadata, download its file and delete it. Metadata (original filename, stored filename, content type, size, upload time) is stored in SQL Server through Entity Framework Core. File contents are stored on disk in a configured folder, never in the database.
 
-## Tech stack
+Key behaviour:
+
+- Uploads are limited to 10 MB and to an allow-list of file types (PDF, DOCX, XLSX, TXT, PNG, JPG/JPEG). The file's leading bytes must match its extension.
+- Files are saved under a server-generated GUID name, never the client's filename, which prevents collisions and path traversal.
+- The database and the storage folder are kept consistent on upload and delete (see [Keeping the database and files consistent](#keeping-the-database-and-files-consistent)).
+- All errors are returned as ProblemDetails JSON.
+
+### Tech stack
 
 - .NET 10 (.NET 8 is the minimum the design needs), ASP.NET Core Web API (controllers)
 - Entity Framework Core 10 with SQL Server (LocalDB for development)
 - Swagger / OpenAPI (Swashbuckle) for interactive docs
 - xUnit, `WebApplicationFactory` and SQLite in-memory for tests
 
-## Prerequisites
+### Project structure
+
+```
+src/DocsManagement.Api/
+  Controllers/   HTTP endpoints (DocumentsController)
+  Services/      Business logic: upload, list, download, delete
+  Storage/       IFileStorage and the local-disk implementation
+  Validation/    File type rules, file validator, filename sanitiser
+  Data/          EF Core DbContext and migrations
+  Models/        Document entity and response DTOs
+  Options/       Strongly typed configuration
+  Errors/        Global exception handler and the oversized-upload filter
+tests/DocsManagement.Api.Tests/
+  Unit/          Validator, sanitiser and storage tests
+  Integration/   End-to-end HTTP tests for every endpoint
+  TestFiles.cs   Builds sample file bytes in memory
+docs/
+  localdb-troubleshooting.md
+```
+
+## 2. Prerequisites and setup
+
+### Prerequisites
 
 - [.NET SDK](https://dotnet.microsoft.com/download) 10.0.404 or a newer 10.0 SDK. The project targets `net10.0`, and `global.json` pins the SDK it was built with while allowing newer 10.0 releases. .NET 8 is the minimum the code itself needs (it uses `TimeProvider` and `IExceptionHandler`), so retargeting means changing the target framework, the `Microsoft.*` package versions and `global.json` together.
-- SQL Server LocalDB. It is installed with Visual Studio's "ASP.NET and web development" workload, or with the SQL Server Express installer. Check it with `sqllocaldb info`. You do not need WAMP/XAMPP or any server running: LocalDB starts automatically when the app connects.
-  - Any other SQL Server instance works too. Change `ConnectionStrings:DefaultConnection` in `src/DocsManagement.Api/appsettings.json`.
-  - If LocalDB reports "SQL Server process failed to start" and its `error.log` mentions *misaligned log IOs*, your disk reports a sector size larger than 4 KB, which SQL Server does not support. Follow [Fixing LocalDB on disks with sectors larger than 4 KB](docs/localdb-troubleshooting.md).
-- EF Core CLI tool, with the same major version as the target framework:
+- SQL Server LocalDB, or any other SQL Server instance. See [Database configuration and setup](#3-database-configuration-and-setup).
+- EF Core CLI tool, with the same major version as the target framework.
 
-  ```powershell
-  dotnet tool install --global dotnet-ef --version 10.*
-  ```
-
-## Getting started
+### Setup
 
 ```powershell
 git clone <repo-url>
 cd DocsManagementAPI
 
-# create the database (also done automatically when running in Development)
-dotnet ef database update --project src/DocsManagement.Api
+# install the EF Core CLI (once per machine)
+dotnet tool install --global dotnet-ef --version 10.*
 
-# trust the local HTTPS certificate (once per machine)
+# trust the local HTTPS development certificate (once per machine)
 dotnet dev-certs https --trust
 
-# run the API
+# restore packages and build the solution
+dotnet build
+```
+
+## 3. Database configuration and setup
+
+### SQL Server LocalDB
+
+LocalDB is installed with Visual Studio's "ASP.NET and web development" workload, or with the SQL Server Express installer. Check it with:
+
+```powershell
+sqllocaldb info
+```
+
+You do not need WAMP/XAMPP or any server running: LocalDB starts automatically when the app connects.
+
+If LocalDB reports "SQL Server process failed to start" and its `error.log` mentions *misaligned log IOs*, your disk reports a sector size larger than 4 KB, which SQL Server does not support. Follow [Fixing LocalDB on disks with sectors larger than 4 KB](docs/localdb-troubleshooting.md).
+
+### Connection string
+
+The connection string is in `src/DocsManagement.Api/appsettings.json`:
+
+```json
+"ConnectionStrings": {
+  "DefaultConnection": "Server=(localdb)\\MSSQLLocalDB;Database=DocsManagementDb;Trusted_Connection=True;TrustServerCertificate=True"
+}
+```
+
+To use another SQL Server instance, change `DefaultConnection`.
+
+### Creating the database
+
+The schema is defined by an EF Core migration in `src/DocsManagement.Api/Data/Migrations`. It creates the `DocsManagementDb` database with a `Documents` table, a unique index on `StoredFileName` and an index on `UploadedAtUtc`.
+
+```powershell
+dotnet ef database update --project src/DocsManagement.Api
+```
+
+When the app runs in the `Development` environment (the default for `dotnet run`), pending migrations are also applied automatically at startup, so this step is optional for local use.
+
+### Other settings
+
+All settings are in `src/DocsManagement.Api/appsettings.json`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ConnectionStrings:DefaultConnection` | `Server=(localdb)\MSSQLLocalDB;Database=DocsManagementDb;...` | Database for document metadata |
+| `Storage:RootPath` | `App_Data/uploads` | Folder for file contents. Relative paths are resolved from the API project folder. Created on startup. Ignored by git. |
+| `Upload:MaxFileSizeBytes` | `10485760` (10 MB) | Maximum size of one uploaded file. The upload request as a whole is capped at 11 MB in `DocumentsController`, so raising this above 10 MB means raising that cap too. |
+
+## 4. Running the application
+
+```powershell
 dotnet run --project src/DocsManagement.Api
 ```
 
-Then open `https://localhost:7023/swagger` to try the endpoints. The ports (`https` 7023, `http` 5151) are set in `Properties/launchSettings.json`.
+The API listens on `https://localhost:7023` and `http://localhost:5151` (set in `src/DocsManagement.Api/Properties/launchSettings.json`). In Development, Swagger UI is available at:
 
-### Running the tests
+```
+https://localhost:7023/swagger
+```
+
+Use it to try every endpoint, including file upload. To run on HTTP only, use `dotnet run --project src/DocsManagement.Api --launch-profile http`.
+
+## 5. Running automated tests
+
+From the repository root:
 
 ```powershell
 dotnet test
 ```
 
-The tests use an in-memory SQLite database and a temporary storage folder, so they do not need SQL Server and leave nothing behind.
+The suite contains:
 
-## Configuration
+- **Unit tests** (`tests/DocsManagement.Api.Tests/Unit`): file validator, filename sanitiser and local file storage, including path-safety checks.
+- **Integration tests** (`tests/DocsManagement.Api.Tests/Integration`): the real HTTP pipeline for every endpoint through `WebApplicationFactory`, covering success cases, validation errors (400, 413, 415), paging, downloads, and the consistency rules for upload and delete when the database or the disk fails.
 
-`src/DocsManagement.Api/appsettings.json`:
+The tests use an in-memory SQLite database and a temporary storage folder, so they do not need SQL Server or LocalDB and leave nothing behind.
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `ConnectionStrings:DefaultConnection` | `Server=(localdb)\MSSQLLocalDB;Database=DocsManagementDb;...` | Database for document metadata |
-| `Storage:RootPath` | `App_Data/uploads` | Folder for file contents. Relative paths are resolved from the API project folder. Created on startup. |
-| `Upload:MaxFileSizeBytes` | `10485760` (10 MB) | Maximum size of one uploaded file. The upload request as a whole is capped at 11 MB in `DocumentsController`, so raising this above 10 MB means raising that cap too. |
-
-## API reference
+## 6. Implemented endpoints
 
 | Method | Route | Description | Success | Errors |
 |---|---|---|---|---|
@@ -100,6 +178,9 @@ curl -F "file=@report.pdf" https://localhost:7023/api/documents
 # list
 curl "https://localhost:7023/api/documents?page=1&pageSize=20"
 
+# get metadata
+curl https://localhost:7023/api/documents/<id>
+
 # download (saves with the original filename)
 curl -OJ https://localhost:7023/api/documents/<id>/download
 
@@ -107,23 +188,7 @@ curl -OJ https://localhost:7023/api/documents/<id>/download
 curl -X DELETE https://localhost:7023/api/documents/<id>
 ```
 
-## Project structure
-
-```
-src/DocsManagement.Api/
-  Controllers/   HTTP endpoints (DocumentsController)
-  Services/      Business logic: upload, list, download, delete
-  Storage/       IFileStorage and the local-disk implementation
-  Validation/    File type rules, file validator, filename sanitiser
-  Data/          EF Core DbContext and migrations
-  Models/        Document entity and response DTOs
-  Options/       Strongly typed configuration
-  Errors/        Global exception handler and the oversized-upload filter
-tests/DocsManagement.Api.Tests/
-  Unit/          Validator, sanitiser and storage tests
-  Integration/   End-to-end HTTP tests for every endpoint
-  TestFiles.cs   Builds sample file bytes in memory
-```
+---
 
 ## Validation and supported file types
 
@@ -147,19 +212,6 @@ Every upload is checked in this order:
 | PNG | `.png` | PNG signature `89 50 4E 47 0D 0A 1A 0A` |
 | JPEG | `.jpg`, `.jpeg` | Starts with `FF D8 FF` |
 
-## Design decisions
-
-- **Controllers over minimal APIs.** The REST surface is easy to read in one place and maps cleanly to the brief.
-- **EF Core without a repository layer.** `DbContext` already acts as a unit of work and repository; an extra layer would add code without adding value at this size.
-- **Simple folder-based layering in one project.** Controllers stay thin, the service holds the logic, storage and validation are separate and testable. Full Clean Architecture would be more ceremony than a five-endpoint API needs.
-- **`IFileStorage` abstraction.** Disk access is isolated behind an interface, so it can be tested and later replaced with Azure Blob Storage or S3 without touching the service.
-- **Result objects for expected outcomes.** "Not found" and "invalid file" are normal results, not exceptions. Exceptions are reserved for unexpected failures, which the global handler turns into a `500` ProblemDetails.
-- **ProblemDetails everywhere.** Clients get one consistent, machine-readable error format.
-- **`TimeProvider` and UTC timestamps.** Makes time testable and avoids time-zone ambiguity. Timestamps are `DateTime` because SQLite, used in the tests, cannot order by `DateTimeOffset`.
-- **GUID filenames.** The id is generated by the application, so it can name the file before the row exists. Collisions are practically impossible and no user input reaches a path.
-- **SQLite in the tests.** The integration tests run the real HTTP pipeline against a real relational database, including transactions, without needing SQL Server. The SQL Server migration itself is not exercised by them.
-- **A filter for oversized uploads.** Left alone, MVC reports a body over the request cap as `400`. `ReportOversizedForm` reads the form before model binding so the client gets the correct `413`.
-
 ## File storage and security
 
 - Files are saved as `{documentId}{extension}` (a GUID), never under the client's filename. This prevents collisions and path traversal.
@@ -181,6 +233,19 @@ Once a file has been written or deleted, the step that finishes the job (saving 
 If two requests delete the same document at once, one gets `204` and the other `404`.
 
 **Remaining edge cases:** if the process crashes between writing a file and saving its row, an orphan file stays on disk (harmless, and a cleanup job could remove it). If the commit fails after the file was deleted, a row without a file remains; downloading it returns `404 Document file not found`, and deleting it again removes the row.
+
+## Design decisions
+
+- **Controllers over minimal APIs.** The REST surface is easy to read in one place and maps cleanly to the brief.
+- **EF Core without a repository layer.** `DbContext` already acts as a unit of work and repository; an extra layer would add code without adding value at this size.
+- **Simple folder-based layering in one project.** Controllers stay thin, the service holds the logic, storage and validation are separate and testable. Full Clean Architecture would be more ceremony than a five-endpoint API needs.
+- **`IFileStorage` abstraction.** Disk access is isolated behind an interface, so it can be tested and later replaced with Azure Blob Storage or S3 without touching the service.
+- **Result objects for expected outcomes.** "Not found" and "invalid file" are normal results, not exceptions. Exceptions are reserved for unexpected failures, which the global handler turns into a `500` ProblemDetails.
+- **ProblemDetails everywhere.** Clients get one consistent, machine-readable error format.
+- **`TimeProvider` and UTC timestamps.** Makes time testable and avoids time-zone ambiguity. Timestamps are `DateTime` because SQLite, used in the tests, cannot order by `DateTimeOffset`.
+- **GUID filenames.** The id is generated by the application, so it can name the file before the row exists. Collisions are practically impossible and no user input reaches a path.
+- **SQLite in the tests.** The integration tests run the real HTTP pipeline against a real relational database, including transactions, without needing SQL Server. The SQL Server migration itself is not exercised by them.
+- **A filter for oversized uploads.** Left alone, MVC reports a body over the request cap as `400`. `ReportOversizedForm` reads the form before model binding so the client gets the correct `413`.
 
 ## Assumptions
 
