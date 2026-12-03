@@ -53,8 +53,8 @@ docs/
 ### Setup
 
 ```powershell
-git clone <repo-url>
-cd DocsManagementAPI
+git clone https://github.com/jamesgabriel-github/DocumentManagement_Gabriel_James.git
+cd DocumentManagement_Gabriel_James
 
 # install the EF Core CLI (once per machine)
 dotnet tool install --global dotnet-ef --version 10.*
