@@ -188,9 +188,7 @@ curl -OJ https://localhost:7023/api/documents/<id>/download
 curl -X DELETE https://localhost:7023/api/documents/<id>
 ```
 
----
-
-## Validation and supported file types
+### Upload validation and supported file types
 
 Every upload is checked in this order:
 
@@ -212,49 +210,76 @@ Every upload is checked in this order:
 | PNG | `.png` | PNG signature `89 50 4E 47 0D 0A 1A 0A` |
 | JPEG | `.jpg`, `.jpeg` | Starts with `FF D8 FF` |
 
-## File storage and security
+## 7. Architecture, data access and file storage
 
-- Files are saved as `{documentId}{extension}` (a GUID), never under the client's filename. This prevents collisions and path traversal.
-- The full path is resolved and checked to stay inside the storage root before any read, write or delete.
-- Files are created with `FileMode.CreateNew`, so an existing file can never be overwritten.
-- The client's filename is sanitised (directory parts, control and invalid characters removed, length limited) and only used for display and the download's `Content-Disposition` header.
-- The stored content type is derived on the server from the validated extension. The client's `Content-Type` is ignored.
-- Downloads send `X-Content-Type-Options: nosniff`.
-- The 10 MB limit is enforced twice: by request size limits on the endpoint (to stop huge bodies early) and by the validator (for a precise `413`).
+### Architecture
 
-## Keeping the database and files consistent
+The API is one ASP.NET Core project with folder-based layers. Each layer has one job and depends on the next one only through an interface, so every piece can be tested on its own.
 
-**Upload:** the file is written first, then the metadata row. If saving the row fails, the file is deleted and the client gets a `500`. A file without a row is invisible to clients, while a row without a file would be a broken record, so this order is the safer one.
+```
+HTTP request
+   │
+   ▼
+DocumentsController      HTTP only: routing, model binding, status codes, ProblemDetails
+   │  IDocumentService
+   ▼
+DocumentService          Business rules and the database/file consistency logic
+   │            │            │
+   │ IFileValidator  AppDbContext (EF Core)   IFileStorage
+   ▼            ▼            ▼
+FileValidator   SQL Server   LocalFileStorage (disk)
+```
 
-**Delete:** the row is deleted inside a database transaction, then the file is deleted, then the transaction is committed. If the file can't be deleted (locked, no permission), the transaction rolls back, both the row and the file remain, and the client gets a `500` and can retry. A file that is already missing counts as deleted.
+- **Controllers over minimal APIs.** The whole REST surface is readable in one class (`Controllers/DocumentsController.cs`) and maps cleanly to the brief. The controller holds no logic; it only turns service results into HTTP responses.
+- **A service layer for the rules.** `Services/DocumentService.cs` owns upload, list, get, download and delete, including the order of database and file operations. Keeping this out of the controller keeps HTTP concerns and business rules apart.
+- **Result objects for expected outcomes.** "Invalid file", "not found" and "file missing on disk" are normal outcomes, returned as small result types (`Services/Results.cs`) rather than exceptions. Exceptions are reserved for real failures, which `Errors/GlobalExceptionHandler.cs` turns into a `500` ProblemDetails without leaking internal details.
+- **ProblemDetails everywhere.** Every error is `application/problem+json` with a `traceId`, so clients get one consistent, machine-readable error format.
+- **Validation as its own component.** `Validation/FileValidator.cs` checks presence, size, filename, extension allow-list and magic bytes, and returns the status code to use (`400`, `413` or `415`).
+- **Dependency injection and options.** Everything is registered in `Program.cs`. Settings are bound to typed options classes (`StorageOptions`, `UploadOptions`). `TimeProvider` is injected so timestamps are testable. The DbContext, validator and service are scoped (one per request); the storage class is a stateless singleton.
+- **Not full Clean Architecture.** Separate projects for domain, application and infrastructure would be more ceremony than a five-endpoint API needs. The interfaces already give the same testability and replaceability.
 
-Once a file has been written or deleted, the step that finishes the job (saving the new row, or committing the delete) is not cancelled if the client disconnects.
+### Data access approach
 
-If two requests delete the same document at once, one gets `204` and the other `404`.
+- **Entity Framework Core with SQL Server.** `Data/AppDbContext.cs` maps the `Document` entity (`Models/Document.cs`) to a `Documents` table using the Fluent API: required columns, maximum lengths, a unique index on `StoredFileName` and an index on `UploadedAtUtc` for sorting.
+- **No repository layer.** `DbContext` already is a unit of work and `DbSet<T>` already is a repository. Wrapping them would add code without adding value at this size, and the service stays easy to read.
+- **Migrations.** The schema is versioned as an EF Core migration (`Data/Migrations`). It is applied with `dotnet ef database update`, or automatically at startup in Development.
+- **Application-generated ids.** The GUID primary key is created by the app (`ValueGeneratedNever`), because the stored filename needs it before the row exists.
+- **Read queries.** List and get use `AsNoTracking()` and project straight into the response DTO, so EF does no change tracking and only fetches the needed columns. The list is ordered newest first, with the id as a tie-breaker so paging is stable.
+- **Transactions.** Delete runs inside a database transaction so the row can be restored if deleting the file fails (see below).
+- **UTC timestamps.** A value converter marks dates read back from the database as UTC. Timestamps are `DateTime` because SQLite, used in the tests, cannot order by `DateTimeOffset`.
 
-**Remaining edge cases:** if the process crashes between writing a file and saving its row, an orphan file stays on disk (harmless, and a cleanup job could remove it). If the commit fails after the file was deleted, a row without a file remains; downloading it returns `404 Document file not found`, and deleting it again removes the row.
+### File storage approach
 
-## Design decisions
+File contents live on disk in `Storage:RootPath` (`App_Data/uploads` by default), never in the database. This keeps the database small and lets downloads be streamed straight from disk.
 
-- **Controllers over minimal APIs.** The REST surface is easy to read in one place and maps cleanly to the brief.
-- **EF Core without a repository layer.** `DbContext` already acts as a unit of work and repository; an extra layer would add code without adding value at this size.
-- **Simple folder-based layering in one project.** Controllers stay thin, the service holds the logic, storage and validation are separate and testable. Full Clean Architecture would be more ceremony than a five-endpoint API needs.
-- **`IFileStorage` abstraction.** Disk access is isolated behind an interface, so it can be tested and later replaced with Azure Blob Storage or S3 without touching the service.
-- **Result objects for expected outcomes.** "Not found" and "invalid file" are normal results, not exceptions. Exceptions are reserved for unexpected failures, which the global handler turns into a `500` ProblemDetails.
-- **ProblemDetails everywhere.** Clients get one consistent, machine-readable error format.
-- **`TimeProvider` and UTC timestamps.** Makes time testable and avoids time-zone ambiguity. Timestamps are `DateTime` because SQLite, used in the tests, cannot order by `DateTimeOffset`.
-- **GUID filenames.** The id is generated by the application, so it can name the file before the row exists. Collisions are practically impossible and no user input reaches a path.
-- **SQLite in the tests.** The integration tests run the real HTTP pipeline against a real relational database, including transactions, without needing SQL Server. The SQL Server migration itself is not exercised by them.
-- **A filter for oversized uploads.** Left alone, MVC reports a body over the request cap as `400`. `ReportOversizedForm` reads the form before model binding so the client gets the correct `413`.
+- **Behind `IFileStorage`.** `Storage/LocalFileStorage.cs` is the only class that builds file paths or touches the disk. It can be faked in tests and replaced with Azure Blob Storage or S3 without changing the service.
+- **GUID filenames.** Files are saved as `{documentId}{extension}`, for example `3f2c5b0e8a414c1e9d7a0a3b1c2d4e5f.pdf`. The client's filename never reaches a path, which rules out collisions and path traversal.
+- **Path checks.** Before any read, write or delete, the stored name must match a strict pattern (32 hex characters, a dot and a short extension), and the resolved full path must still be inside the storage root.
+- **No overwrites.** Files are created with `FileMode.CreateNew`, so an existing file can never be replaced. A partially written file is deleted if the copy fails.
+- **Safe original filenames.** The client's filename is sanitised (directory parts, control and invalid characters removed, length limited) and is only used for display and the download's `Content-Disposition` header.
+- **Server-derived content type.** The stored and served content type comes from the validated extension. The client's `Content-Type` is ignored. Downloads send `X-Content-Type-Options: nosniff` and support range requests.
+- **10 MB enforced twice.** Request size limits on the upload endpoint stop huge bodies early, and the validator checks the exact file length. Both return `413`.
 
-## Assumptions
+#### Keeping the database and files consistent
+
+- **Upload:** the file is written first, then the metadata row. If saving the row fails, the file is deleted and the client gets a `500`. A file without a row is invisible to clients, while a row without a file would be a broken record, so this order is the safer one.
+- **Delete:** the row is deleted inside a database transaction, then the file is deleted, then the transaction is committed. If the file can't be deleted (locked, no permission), the transaction rolls back, both the row and the file remain, and the client gets a `500` and can retry. A file that is already missing counts as deleted.
+- Once a file has been written or deleted, the step that finishes the job (saving the new row, or committing the delete) is not cancelled if the client disconnects.
+- If two requests delete the same document at once, one gets `204` and the other `404`.
+
+## 8. Known limitations, assumptions and incomplete requirements
+
+### Incomplete requirements
+
+None. All five endpoints, the 10 MB limit, safe filenames, path traversal protection, SQL Server metadata storage, disk file storage and database/file consistency on upload and delete are implemented and covered by tests.
+
+### Assumptions
 
 - Supported types are PDF, DOCX, XLSX, TXT, PNG and JPG/JPEG. Everything else is rejected with `415`.
-- Content validation checks the extension and the file's leading "magic bytes". It is not a full format parser or a virus scan. DOCX and XLSX are only checked as ZIP containers.
-- A `.txt` file is accepted if it has no NUL bytes in its first 8 KB.
+- The client's `Content-Type` for a file is ignored; the server derives it from the validated extension.
 - 10 MB means 10 × 1024 × 1024 = 10,485,760 bytes.
 - One file per upload request, sent in the form field `file`.
-- The client's `Content-Type` for a file is ignored; the server derives it from the validated extension.
+- A `.txt` file is accepted if it has no NUL bytes in its first 8 KB.
 - The stored file keeps the validated extension in lowercase (`.jpeg` stays `.jpeg`).
 - Uploading the same content twice creates two separate documents.
 - An id that is not a valid GUID returns `404`.
@@ -262,7 +287,19 @@ If two requests delete the same document at once, one gets `204` and the other `
 - Delete is permanent (no soft delete or recycle bin).
 - No authentication or authorization, as stated in the brief.
 
-## Possible improvements
+### Known limitations
+
+- **Two size limits to keep in step.** The upload request is capped at 11 MB by a constant in `DocumentsController`, while the 10 MB file limit is configurable. Raising `Upload:MaxFileSizeBytes` above about 11 MB also needs that constant raised.
+- **DOCX and XLSX are only checked as ZIP files.** Content validation reads the leading "magic bytes"; it is not a full format parser, so any ZIP renamed to `.docx` or `.xlsx` is accepted.
+- **No virus scanning** of uploaded files.
+- **Local disk storage doesn't scale out.** Several API instances would each have their own folder. A shared store (Azure Blob Storage, S3) would be needed, and can be added as another `IFileStorage`.
+- **LocalDB is for Windows development only.** Production or another OS needs a full SQL Server instance and its own connection string.
+- **Orphan files after a crash.** If the process stops between writing a file and saving its row, the file stays on disk. It is harmless (no row points to it), but there is no cleanup job yet. Likewise, if the delete commit fails after the file was removed, a row without a file remains; downloading it returns `404` and deleting it again removes the row.
+- **Tests run on SQLite, not SQL Server.** The integration tests use a real relational database with transactions, but SQL Server–specific behaviour and the migration itself are not exercised by them.
+- **Migrations run automatically only in Development.** Other environments need `dotnet ef database update` as a deployment step.
+- **Uploads are buffered by ASP.NET Core** before validation rather than streamed, which is fine for 10 MB files but not for very large ones.
+
+### Possible improvements
 
 - Background job to remove orphan files
 - Virus scanning of uploads
@@ -272,3 +309,11 @@ If two requests delete the same document at once, one gets `204` and the other `
 - Authentication, authorization and rate limiting
 - Soft delete with a retention period
 - Docker Compose setup with SQL Server
+
+## 9. AI-Assisted Development
+
+I used Claude throughout this project. I started with Claude Desktop (Opus) to break down the requirements and write an implementation guide. Its first plan went well beyond what the assignment asked for, with things like authentication, folders and document versioning, so I pulled it back to the simplest design that still covered every requirement. Once I was happy with the guide, I gave it to Claude Code in VS Code to build the project. I also used Claude to help with the README and to walk me through the finished code.
+
+After it was built, I went through the whole codebase: how a request flows through the app, the controller and service, how files are stored and named, filename validation, the DbContext and entity, error handling, startup and configuration, and the tests. Along the way I made a few changes myself, such as setting .NET 8 as the minimum version instead of locking the project to it, and reorganizing the README.
+
+There are a few areas I'm less confident about. For .docx and .xlsx files, the validation only checks that the file is a ZIP, not that it's a real Office document. The overall request size limit is hard-coded, while the 10 MB file limit comes from config, so the two could drift apart. If the app crashed right after saving a file but before saving its database record, that file would be left behind. And the tests run on an in-memory SQLite database rather than SQL Server, so anything specific to SQL Server isn't tested.
