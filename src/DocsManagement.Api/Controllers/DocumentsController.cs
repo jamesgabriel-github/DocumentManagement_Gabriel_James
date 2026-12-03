@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using DocsManagement.Api.Errors;
 using DocsManagement.Api.Models.Dtos;
 using DocsManagement.Api.Services;
 using Microsoft.AspNetCore.Mvc;
@@ -7,7 +8,6 @@ namespace DocsManagement.Api.Controllers;
 
 [ApiController]
 [Route("api/documents")]
-[Produces("application/json")]
 public sealed class DocumentsController(IDocumentService documents) : ControllerBase
 {
     /// <summary>Room for a 10 MB file plus multipart overhead. The exact file limit is checked by the validator.</summary>
@@ -17,6 +17,7 @@ public sealed class DocumentsController(IDocumentService documents) : Controller
     [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxRequestBytes)]
     [RequestFormLimits(MultipartBodyLengthLimit = MaxRequestBytes)]
+    [ReportOversizedForm]
     [ProducesResponseType<DocumentResponse>(StatusCodes.Status201Created)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status413PayloadTooLarge)]
