@@ -1,5 +1,8 @@
 using DocsManagement.Api.Data;
 using DocsManagement.Api.Options;
+using DocsManagement.Api.Services;
+using DocsManagement.Api.Storage;
+using DocsManagement.Api.Validation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -12,6 +15,11 @@ builder.Services.Configure<UploadOptions>(builder.Configuration.GetSection(Uploa
 
 builder.Services.AddDbContext<AppDbContext>(o =>
     o.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
+
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<IFileStorage, LocalFileStorage>();
+builder.Services.AddScoped<IFileValidator, FileValidator>();
+builder.Services.AddScoped<IDocumentService, DocumentService>();
 
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
